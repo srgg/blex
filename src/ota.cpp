@@ -162,9 +162,10 @@ namespace ota {
         static bool end();
 
         /**
-         * @brief Trigger device reboot to apply new firmware
+         * @brief Abort the session: reset runtime state from the persisted NVS offset and size
+         * @details Keeps NVS. The partition is re-acquired by the next query; the CRC is recomputed from flash.
          */
-        static void triggerDfu();
+        static void abort();
 
         /**
          * @brief Get OTA partition maximum size
@@ -308,10 +309,8 @@ namespace ota {
                 // NVS intentionally NOT cleared: client handles corruption via SELECT_OBJECT CRC verification.
                 // Preserving NVS allows resume from last checkpoint if client deems data valid.
 
-                // Clear runtime state only
+                // Release the partition only; OtaManager::abort() reloads offset and size from NVS
                 otaPartition = nullptr;
-                otaOffset = 0;
-                otaTotalSize = 0;
             }
 
             OtaError commit() {
@@ -341,12 +340,6 @@ namespace ota {
                 otaPartition = nullptr;
 
                 return OtaError::NONE;
-            }
-
-            // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
-            // Non-static to maintain a consistent interface for platform-specific implementations
-            void triggerDfu() {
-                esp_restart();
             }
 
             uint32_t getMaxSize() const {
@@ -410,7 +403,7 @@ namespace ota {
 
         state.lastPersistedOffset = 0;
         state.packetsSinceLastNotify = 0;
-        state.cached_crc = 0xFFFFFFFF;  // CRC32 initial value
+        state.cached_crc = 0;  // esp_crc32_le inverts in and out: seed 0 gives the standard CRC-32
         state.crc_initialized = true;   // Fresh start: initialize CRC for incremental updates
         setError(NONE);
 
@@ -435,7 +428,7 @@ namespace ota {
         if (state.written + len > state.expectedSize) {
             BLEX_LOG_ERROR("[OTA] Firmware write would exceed expectedSize: written=%" PRIu32 " + len=%zu > expected=%" PRIu32 "\n",
                            state.written, len, state.expectedSize);
-            getImpl()->abort();
+            abort();
             return setError(OTA_OUT_OF_RANGE);
         }
 
@@ -443,7 +436,7 @@ namespace ota {
         const auto flash_start = esp_timer_get_time();
 #endif
         if (setError(getImpl()->write(data, len)) != NONE) {
-            getImpl()->abort();
+            abort();
             return lastError();
         }
 #if BLEX_LOG_LEVEL >= BLEX_LOG_LEVEL_DEBUG
@@ -509,17 +502,7 @@ namespace ota {
     }
 
     uint32_t OtaManager::crc32_update(uint32_t crc, const uint8_t* data, const size_t len) {
-        if constexpr (false) {
-            for (size_t i = 0; i < len; ++i) {
-                crc ^= data[i];
-                for (int k = 0; k < 8; k++) {
-                    crc = crc & 1 ? crc >> 1 ^ 0xEDB88320 : crc >> 1;
-                }
-            }
-            return crc;
-        } else {
-            return esp_crc32_le(crc, data, len);
-        }
+        return esp_crc32_le(crc, data, len);
     }
 
     uint32_t OtaManager::getCrc() {
@@ -527,17 +510,17 @@ namespace ota {
 
         // If resuming (written > 0 but CRC not calculated yet), compute from flash ONCE and cache it
         if (!state.crc_initialized && state.written > 0) {
-            state.cached_crc = ~computePartitionCrc();
+            state.cached_crc = computePartitionCrc();
             state.crc_initialized = true;
         }
 
-        return ~state.cached_crc;
+        return state.cached_crc;
     }
 
     uint32_t OtaManager::computePartitionCrc() {
 
         const RuntimeState& state = OtaManager::state();
-        uint32_t crc = 0xFFFFFFFF;
+        uint32_t crc = 0;
         constexpr size_t BUF_SIZE = 512;  // Match BLE packet size
         uint8_t buf[BUF_SIZE];  // Local: 512 bytes on stack (safe for BLE task)
 
@@ -560,7 +543,7 @@ namespace ota {
                 vTaskDelay(pdMS_TO_TICKS(1));
             }
         }
-        return ~crc;
+        return crc;
     }
 
     bool OtaManager::end() {
@@ -569,7 +552,7 @@ namespace ota {
         // size check
         if (state.expectedSize != 0 && state.written != state.expectedSize) {
             // mismatch
-            getImpl()->abort();
+            abort();
             setError(SIZE_MISMATCH);
             BLEX_LOG_ERROR("[OTA] Size mismatch: written=%" PRIu32 ", expected=%" PRIu32 "\n",
                 state.written, state.expectedSize);
@@ -588,8 +571,16 @@ namespace ota {
         return true;
     }
 
-    void OtaManager::triggerDfu() {
-        getImpl()->triggerDfu();
+    void OtaManager::abort() {
+        RuntimeState& state = OtaManager::state();
+
+        getImpl()->abort();
+        getImpl()->loadProgress(state);  // otaOffset must follow state.written, else the next write lands at 0
+
+        state.lastPersistedOffset = state.written;
+        state.packetsSinceLastNotify = 0;
+        state.cached_crc = 0;
+        state.crc_initialized = false;  // recomputed from flash by getCrc()
     }
 
     uint32_t OtaManager::getMaxSize() {
@@ -689,7 +680,7 @@ namespace ota {
          * @brief Handle EXECUTE_OBJECT command - finalize OTA and trigger device reboot
          * @param writer Response writer callback
          */
-        void doExecuteObject(const ResponseWriterFn writer) {
+        bool doExecuteObject(const ResponseWriterFn writer) {
             protocol::command_response_t response{};
             response.header.request_opcode = protocol::EXECUTE_OBJECT;
             response.header.status = protocol::SUCCESS;
@@ -704,19 +695,31 @@ namespace ota {
                 writer(reinterpret_cast<const uint8_t*>(&response), responseLength);
 
                 BLEX_LOG_ERROR("[OTA CMD] EXECUTE_OBJECT execution failed: code %d\n", OtaManager::lastError());
-            } else {
-                const uint32_t bytes = OtaManager::getOffset();
-                const uint32_t crc = OtaManager::getCrc();
-
-                constexpr size_t responseLength = sizeof(protocol::response_header_t);
-                writer(reinterpret_cast<const uint8_t*>(&response), responseLength);
-
-                BLEX_LOG_INFO("[OTA] Firmware update applied: %" PRIu32 " bytes, crc=0x%08" PRIX32 ". Rebooting device...\n", bytes, crc);
-                delay(500);
-
-                // Trigger reboot to apply new firmware
-                OtaManager::triggerDfu();
+                return false;
             }
+
+            const uint32_t bytes = OtaManager::getOffset();
+            const uint32_t crc = OtaManager::getCrc();
+
+            constexpr size_t responseLength = sizeof(protocol::response_header_t);
+            writer(reinterpret_cast<const uint8_t*>(&response), responseLength);
+
+            BLEX_LOG_INFO("[OTA] Firmware update applied: %" PRIu32 " bytes, crc=0x%08" PRIX32 "\n", bytes, crc);
+            return true;
+        }
+
+        void doAbort() {
+            OtaManager::abort();
+        }
+
+        void doReject(const ResponseWriterFn writer, const uint8_t opcode) {
+            OtaManager::abort();
+
+            protocol::response_header_t response;
+            response.request_opcode = opcode;
+            response.status = protocol::OPERATION_FAILED;
+            writer(reinterpret_cast<const uint8_t*>(&response), sizeof(response));
+            BLEX_LOG_WARN("[OTA CMD] opcode 0x%02X rejected by policy\n", opcode);
         }
 
         /**

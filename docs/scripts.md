@@ -169,7 +169,7 @@ Firmware updates over USB require physical access to devices:
 1. **Nordic DFU Protocol Implementation:**
    - Implements Nordic DFU over BLE (UUID 0000fe59-0000-1000-8000-00805f9b34fb)
    - Transfers firmware binary in 512-byte packets
-   - CRC32 verification with incremental computation
+   - Standard CRC-32 (`zlib.crc32`) verification with incremental computation
    - Packet Receipt Notifications (PRN) for reliability
 
 2. **Reliable Transfer:**

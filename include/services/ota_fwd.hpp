@@ -152,10 +152,23 @@ namespace ota {
             void doCalculateCrc(ResponseWriterFn writer);
 
             /**
-             * @brief Handle EXECUTE_OBJECT command - finalize OTA and reboot
+             * @brief Handle EXECUTE_OBJECT command - finalize OTA (the caller reboots)
              * @param writer Response writer callback for sending final response
+             * @return true if the boot partition was set and the response was SUCCESS
              */
-            void doExecuteObject(ResponseWriterFn writer);
+            bool doExecuteObject(ResponseWriterFn writer);
+
+            /**
+             * @brief Abort the session: reset runtime state, keep the persisted NVS offset and size
+             */
+            void doAbort();
+
+            /**
+             * @brief Abort the session and answer `opcode` with OPERATION_FAILED (policy denied)
+             * @param writer Response writer callback for sending the response
+             * @param opcode Rejected request opcode
+             */
+            void doReject(ResponseWriterFn writer, uint8_t opcode);
 
             /**
              * @brief Handle SELECT_OBJECT command - query OTA session state

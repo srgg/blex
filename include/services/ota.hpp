@@ -45,7 +45,7 @@
  *    - Server increments offset, persists to NVS every 32KB
  *    - If PRN enabled: auto-sends [0x60][0x03][SUCCESS][offset:4][crc32:4] every N packets
  * 4. **EXECUTE_OBJECT**
- *    - Server verifies size==expectedSize, validates CRC, sets boot partition, reboots
+ *    - Server verifies size==expectedSize, sets boot partition, then calls Hooks::on_complete() (reboot)
  *    - Response: [0x60][0x04][SUCCESS] then reboot
  *
  * ## Resume After Interruption (Continue from Persisted Offset)
@@ -68,6 +68,12 @@
  * - **Packet Receipt Notification (PRN)**: Auto-notification every N packets (8-128, default off)
  * - **Connection Keepalive**: vTaskDelay() every 32 packets (write), 16 blocks (CRC), 64KB (erase)
  *
+ * # Policy Hooks
+ * `OtaService<Blex, Hooks>` takes a compile-time policy (default `ota::DefaultHooks`), see its docs.
+ *
+ * # CRC
+ * Standard CRC-32 (IEEE, equal to zlib.crc32; `crc32("123456789") == 0xCBF43926`).
+ *
  * @note Thread-safe: OtaServiceImpl uses per-service ScopedLock for all operations
  * @note Resume requires NVS persistence + client CRC verification; server doesn't auto-resume
  * @warning CRC32 detects corruption but NOT tampering - add ECDSA signature verification for production
@@ -81,8 +87,34 @@
 #include "blex/binary_command.hpp"
 #include "blex/platform.hpp"
 
+#include <esp_system.h>
+#include <type_traits>
+
 namespace ota
 {
+    /**
+     * @brief Default OTA policy: everything allowed, reboot on completion
+     * @details Replace by passing another type as the `Hooks` parameter of OtaService.
+     * All members are compile-time resolved; a custom policy must provide all three.
+     */
+    struct DefaultHooks {
+        /**
+         * @brief Gate for CREATE_OBJECT, every data write and EXECUTE_OBJECT
+         * @return false: control requests are answered with OPERATION_FAILED (0x05), data writes are
+         * dropped and the session is aborted (runtime state reset, persisted NVS offset and size kept)
+         */
+        static bool can_write() { return true; }
+
+        /**
+         * @brief Called once esp_ota_set_boot_partition succeeded (replaces the direct restart)
+         * @note Runs in the BLE host task, must not block long; the hook itself must reboot the device
+         */
+        static void on_complete() { esp_restart(); }
+
+        /// true: both OTA characteristics require an encrypted link for writes
+        static constexpr bool require_encryption = false;
+    };
+
     /// Connection parameters for OTA speed optimization
     namespace connection {
         /// Fast connection parameters for OTA transfer (8-15ms interval)
@@ -94,14 +126,21 @@ namespace ota
         /**
          * @brief OTA service implementation using binary command dispatch
          * @tparam Blex blex<LockPolicy> type for characteristic definitions
+         * @tparam Hooks policy type, see DefaultHooks
          *
          * @details Implements exclusive OTA access - only one connection can own the OTA session.
          * The first connection to subscribe to CtrlChar notifications becomes the owner.
          * Commands and data from non-owner connections are rejected.
          */
-        template<typename Blex>
+        template<typename Blex, typename Hooks>
         class OtaServiceImpl {
             using Perms = Blex::template Permissions<>;
+            using CtrlPerms = std::conditional_t<Hooks::require_encryption,
+                typename Perms::AllowEncryptedWrite::AllowNotify, typename Perms::AllowWrite::AllowNotify>;
+            /// NimBLE enforces the write security flag only when plain WRITE is enabled, so an encrypted
+            /// data characteristic must also allow (encrypted) write-with-response.
+            using DataPerms = std::conditional_t<Hooks::require_encryption,
+                typename Perms::AllowEncryptedWrite::AllowWriteNoResponse, typename Perms::AllowWriteNoResponse>;
             using CharCallbacks = Blex::template CharacteristicCallbacks<>;
             using guard_t = blex_sync::ScopedLock<Blex::template lock_policy, OtaServiceImpl>;
 
@@ -244,6 +283,10 @@ namespace ota
                 session_.switchToFastConnection(handle);
 
                 guard_t guard;
+                if (!Hooks::can_write()) {
+                    dfu::doAbort();
+                    return;
+                }
                 dfu::handle_write_data(ctrlWriter, data, len);
             }
 
@@ -253,6 +296,10 @@ namespace ota
             using command_dispatcher = blex_binary_command::Dispatcher<
                 blex_binary_command::Command<protocol::CREATE_OBJECT, [](const protocol::create_object_payload_t& payload){
                     guard_t guard;
+                    if (!Hooks::can_write()) {
+                        dfu::doReject(ctrlWriter, protocol::CREATE_OBJECT);
+                        return;
+                    }
                     dfu::doCreateObject(ctrlWriter, payload);
             }>,
             blex_binary_command::Command<protocol::SET_RECEIPT_NOTIFY, [](const protocol::set_prn_payload_t& payload){
@@ -265,7 +312,13 @@ namespace ota
             }>,
             blex_binary_command::Command<protocol::EXECUTE_OBJECT, [] {
                 guard_t guard;
-                dfu::doExecuteObject(ctrlWriter);
+                if (!Hooks::can_write()) {
+                    dfu::doReject(ctrlWriter, protocol::EXECUTE_OBJECT);
+                    return;
+                }
+                if (dfu::doExecuteObject(ctrlWriter)) {
+                    Hooks::on_complete();
+                }
             }>,
             blex_binary_command::Command<protocol::SELECT_OBJECT, [](const protocol::select_object_payload_t& payload) {
                 guard_t guard;
@@ -288,7 +341,7 @@ namespace ota
             using CtrlChar = Blex::template Characteristic<
                 typename command_dispatcher::buffer_type,
                 uuids::DFU_CTRL,
-                typename Perms::AllowWrite::AllowNotify,
+                CtrlPerms,
                 typename CharCallbacks::template WithOnWrite<onCtrlWrite>
                                       ::template WithOnSubscribe<onCtrlSubscribe>
             >;
@@ -302,7 +355,7 @@ namespace ota
             using DataChar = Blex::template Characteristic<
                 uint8_t[MAX_DATA_CHUNK_SIZE],
                 uuids::DFU_DATA,
-                typename Perms::AllowWriteNoResponse,
+                DataPerms,
                 typename CharCallbacks::template WithOnWrite<onWriteData>
             >;
         };
@@ -312,7 +365,7 @@ namespace ota
     /// Safe here: header-only design with a single translation unit ensures no ODR violations.
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wsubobject-linkage"
-    template<typename Blex, typename C = detail::OtaServiceImpl<Blex> >
+    template<typename Blex, typename Hooks = DefaultHooks, typename C = detail::OtaServiceImpl<Blex, Hooks> >
     struct OtaService : C, Blex::template Service<
         0xFE59,
         typename C::CtrlChar, typename C::DataChar
