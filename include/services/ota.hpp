@@ -39,7 +39,7 @@
  *    - Server erases partition, sets expectedSize=firmware_size, offset=0
  *    - Response: [0x60][0x01][SUCCESS]
  * 2. **SET_RECEIPT_NOTIFICATION** (prn=16) [optional]
- *    - Server enables automatic CRC notifications every 16 data packets
+ *    - Server enables automatic CRC notifications every 16 data packets, counted from this command
  *    - Response: [0x60][0x02][SUCCESS]
  * 3. Write firmware via **Data Characteristic** (≤512-byte chunks, no response)
  *    - Server increments offset, persists to NVS every 32KB
@@ -59,6 +59,10 @@
  * 4. Write remaining firmware via **Data Characteristic** (from offset onwards)
  *    - Server continues incrementing offset, persisting every 32KB
  * 5. **EXECUTE_OBJECT** to finalize and reboot
+ *
+ * A session that cannot complete is discarded, NVS included, and the next SELECT_OBJECT reports offset 0:
+ * a failed CREATE_OBJECT erase, a failed EXECUTE_OBJECT, a data write past expectedSize. A flash write
+ * error or a write denied by `Hooks::can_write()` keeps the persisted offset for a resume.
  *
  * # Implementation Details
  * - **State Persistence**: NVS stores {offset, expectedSize} every 32KB + on CREATE_OBJECT

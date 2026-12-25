@@ -125,7 +125,7 @@ namespace ota {
         /**
          * @brief Initialize OTA session - erases partition and sets expected size
          * @param totalSize Total firmware size in bytes
-         * @return true if successful, false on error (check lastError())
+         * @return true if successful, false on error (check lastError()); a failure discards the session
          */
         static bool begin(uint32_t totalSize);
 
@@ -157,7 +157,8 @@ namespace ota {
 
         /**
          * @brief Finalize OTA - verify size, set boot partition, clear NVS
-         * @return true if successful, false on error
+         * @return true if successful, false on error; a failure discards the session, so the next
+         * SELECT_OBJECT reports offset 0
          */
         static bool end();
 
@@ -173,6 +174,9 @@ namespace ota {
          */
         static uint32_t getMaxSize();
     private:
+        /// abort() with the NVS offset and size dropped: the next SELECT_OBJECT reports offset 0
+        static void discard();
+
         /**
          * @brief Compute CRC32 of entire written partition data
          * @return CRC32 checksum (reads from flash in 512-byte chunks)
@@ -313,6 +317,12 @@ namespace ota {
                 otaPartition = nullptr;
             }
 
+            // Forgets the session in NVS; OtaManager::abort() then reloads offset 0 and size 0.
+            void clearProgress() {
+                prefs.remove(NVS_KEY_OFFSET);
+                prefs.remove(NVS_KEY_SIZE);
+            }
+
             OtaError commit() {
                 if (!otaPartition) {
                     BLEX_LOG_ERROR("[OTA] commit: no partition\n");
@@ -333,8 +343,7 @@ namespace ota {
                 }
 
                 // Clear NVS and reset runtime state
-                prefs.remove(NVS_KEY_OFFSET);
-                prefs.remove(NVS_KEY_SIZE);
+                clearProgress();
                 otaOffset = 0;
                 otaTotalSize = 0;
                 otaPartition = nullptr;
@@ -393,6 +402,8 @@ namespace ota {
         RuntimeState& state = OtaManager::state();
 
         if (setError(getImpl()->begin(totalSize)) != NONE) {
+            // The impl stands at offset 0 with the new size: a kept `written` would resume flash writes there.
+            discard();
             return false;
         }
 
@@ -428,7 +439,8 @@ namespace ota {
         if (state.written + len > state.expectedSize) {
             BLEX_LOG_ERROR("[OTA] Firmware write would exceed expectedSize: written=%" PRIu32 " + len=%zu > expected=%" PRIu32 "\n",
                            state.written, len, state.expectedSize);
-            abort();
+            // The persisted size is that of another image: a kept session would abort every resume here.
+            discard();
             return setError(OTA_OUT_OF_RANGE);
         }
 
@@ -468,9 +480,10 @@ namespace ota {
 
         // persist occasionally
         if (state.written - state.lastPersistedOffset >= PERSIST_INTERVAL) {
+            // Not fatal: the resume point stays at the last persisted offset, the receipt below still
+            // goes out, and the next attempt waits one PERSIST_INTERVAL.
             if (!getImpl()->persistProgress(state)) {
-                // persistent failure is not fatal; just record error
-                return setError(PERSIST_FAIL);
+                BLEX_LOG_ERROR("[OTA] progress not persisted at offset=%" PRIu32 "\n", state.written);
             }
             state.lastPersistedOffset = state.written;
         }
@@ -494,7 +507,9 @@ namespace ota {
     }
 
     void OtaManager::setPrn(const uint16_t prn) {
-        state().prnValue = prn;
+        RuntimeState& state = OtaManager::state();
+        state.prnValue = prn;
+        state.packetsSinceLastNotify = 0;  // the client counts receipts from its SET_PRN, also on a resume
     }
 
     uint32_t OtaManager::getOffset() {
@@ -552,7 +567,7 @@ namespace ota {
         // size check
         if (state.expectedSize != 0 && state.written != state.expectedSize) {
             // mismatch
-            abort();
+            discard();
             setError(SIZE_MISMATCH);
             BLEX_LOG_ERROR("[OTA] Size mismatch: written=%" PRIu32 ", expected=%" PRIu32 "\n",
                 state.written, state.expectedSize);
@@ -563,6 +578,7 @@ namespace ota {
 
         if (lastError() != NONE) {
             BLEX_LOG_ERROR("[OTA] commit() failed with error=%d\n", lastError());
+            discard();
             return false;
         }
 
@@ -581,6 +597,11 @@ namespace ota {
         state.packetsSinceLastNotify = 0;
         state.cached_crc = 0;
         state.crc_initialized = false;  // recomputed from flash by getCrc()
+    }
+
+    void OtaManager::discard() {
+        getImpl()->clearProgress();
+        abort();
     }
 
     uint32_t OtaManager::getMaxSize() {
