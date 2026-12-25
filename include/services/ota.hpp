@@ -133,7 +133,7 @@ namespace ota
          * @tparam Hooks policy type, see DefaultHooks
          *
          * @details Implements exclusive OTA access - only one connection can own the OTA session.
-         * The first connection to subscribe to CtrlChar notifications becomes the owner.
+         * The first connection to write CtrlChar or DataChar becomes the owner.
          * Commands and data from non-owner connections are rejected.
          */
         template<typename Blex, typename Hooks>
@@ -228,15 +228,13 @@ namespace ota
             }
 
             /**
-             * @brief Control characteristic subscribe handler - manages ownership
+             * @brief Control characteristic subscribe handler - releases ownership
+             * @details A subscription restored from a bond arrives on every connect with no update
+             * running, so only a write takes the session.
              */
             static void onCtrlSubscribe(const uint16_t subValue, typename Blex::ConnectionInfo& connInfo) {
-                uint16_t handle = connInfo.getConnHandle();
-
-                if (subValue > 0) {
-                    session_.tryAcquire(handle);
-                } else {
-                    session_.release(handle);
+                if (subValue == 0) {
+                    session_.release(connInfo.getConnHandle());
                 }
             }
 
