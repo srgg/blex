@@ -149,15 +149,14 @@ namespace ota
             using guard_t = blex_sync::ScopedLock<Blex::template lock_policy, OtaServiceImpl>;
 
             /**
-             * @brief OTA session state manager - handles ownership and connection speed
-             * @details Encapsulates exclusive access logic. Uses CtrlChar::updateConnectionParams
-             * for connection parameter updates (accessed via forward-declared CtrlChar).
+             * @brief OTA session state manager - handles ownership
+             * @details Encapsulates exclusive access logic. The connection parameters stay the
+             * central's: the service requests none.
              */
             class OtaSession {
                 static constexpr uint16_t INVALID_HANDLE = 0xFFFF;
 
                 uint16_t owner_handle = INVALID_HANDLE;
-                bool in_fast_mode = false;
 
                 [[nodiscard]] bool hasOwner() const { return owner_handle != INVALID_HANDLE; }
                 [[nodiscard]] bool isOwner(const uint16_t handle) const { return owner_handle == handle; }
@@ -174,50 +173,20 @@ namespace ota
                         return true;
                     }
                     if (owner_handle == handle) {
-                        BLEX_LOG_WARN("[OTA] Session already locked by %u\n", owner_handle);
-                        return true;  // Already owner
+                        return true;  // Already owner; no log: every data packet takes this path
                     }
                     BLEX_LOG_WARN("[OTA] Rejecting acquire session request from %u; session already locked by %u\n", handle, owner_handle);
                     return false;
                 }
 
                 /**
-                 * @brief Release OTA session and restore connection params
+                 * @brief Release OTA session
                  */
                 void release(const uint16_t handle) {
                     guard_t guard;
                     if (isOwner(handle)) {
-                        restoreConnection_unlocked(handle);
                         owner_handle = INVALID_HANDLE;
                         BLEX_LOG_INFO("[OTA] Session released by connection %u\n", handle);
-                    }
-                }
-
-                /**
-                 * @brief Switch to fast connection parameters for OTA transfer
-                 * @note Disabled: macOS/iOS centrals ignore peripheral connection parameter requests.
-                 *       The central controls connection intervals. On Linux, use sysfs to set intervals.
-                 */
-                void switchToFastConnection([[maybe_unused]] uint16_t handle) {
-                    guard_t guard;
-                    if (!in_fast_mode) {
-                        BLEX_LOG_INFO("[OTA] Attempting to switch to fast connection (interval %u-%u ms)\n",
-                            connection::FAST_MIN_INTERVAL_MS, connection::FAST_MAX_INTERVAL_MS);
-
-                        CtrlChar::updateConnectionParams(handle,
-                            connection::FAST_MIN_INTERVAL_MS, connection::FAST_MAX_INTERVAL_MS, 0, 4000);
-                        in_fast_mode = true;
-
-                    }
-                }
-
-            private:
-                /// Called with lock held
-                void restoreConnection_unlocked([[maybe_unused]] uint16_t handle) {
-                    if (in_fast_mode) {
-                        BLEX_LOG_INFO("[OTA] Restoring default connection params\n");
-                        CtrlChar::restoreDefaultConnectionParams(handle);
-                        in_fast_mode = false;
                     }
                 }
             };
@@ -272,7 +241,7 @@ namespace ota
             }
 
             /**
-             * @brief Data characteristic write handler with ownership and speed management
+             * @brief Data characteristic write handler with ownership management
              */
             static void onWriteData(const uint8_t* data, const size_t len, typename Blex::ConnectionInfo& connInfo) {
                 uint16_t handle = connInfo.getConnHandle();
@@ -282,9 +251,6 @@ namespace ota
                     BLEX_LOG_DEBUG("[OTA] Data ignored from %u\n", handle);
                     return;
                 }
-
-                // Switch to fast connection on first data
-                session_.switchToFastConnection(handle);
 
                 guard_t guard;
                 if (!Hooks::can_write()) {

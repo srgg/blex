@@ -43,7 +43,8 @@ MyBlex::PassiveAdvService<ota::OtaService<MyBlex>>
 
 - Resumable updates after power loss or disconnect
 - Standard CRC-32 (equal to `zlib.crc32`) verification with incremental computation
-- NVS-backed progress persistence (every 32KB); a failed CREATE_OBJECT erase, a failed EXECUTE_OBJECT or a data write past the size CREATE_OBJECT gave discards it, and SELECT_OBJECT then reports offset 0
+- NVS-backed progress persistence (every 32KB); a failed CREATE_OBJECT erase, an EXECUTE_OBJECT whose size or commit check fails, or a data write past the size CREATE_OBJECT gave discards it, and SELECT_OBJECT then reports offset 0
+- EXECUTE_OBJECT with no session, or before any data arrived, answers OPERATION_FAILED, sets no boot partition and keeps the progress
 - Packet receipt notifications (PRN) for reliability
 - Compile-time policy hooks (`ota::OtaService<MyBlex, MyHooks>`): `can_write()` gates CREATE_OBJECT, every data write and EXECUTE_OBJECT (denied: status FAILED, data dropped, session aborted, NVS progress kept); `on_complete()` runs after the boot partition is set and must reboot; `require_encryption` makes both characteristics require an encrypted link. `ota::DefaultHooks` allows everything and calls `esp_restart()`.
 - Compatible with Nordic DFU protocol

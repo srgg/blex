@@ -329,7 +329,7 @@ namespace ota {
                     return OtaError::NO_PARTITION;
                 }
 
-                if (otaTotalSize != 0 && otaOffset != otaTotalSize) {
+                if (otaTotalSize == 0 || otaOffset != otaTotalSize) {
                     BLEX_LOG_ERROR("[OTA] commit: size mismatch, written=%" PRIu32 ", expected=%" PRIu32 "\n",
                                    otaOffset, otaTotalSize);
                     return OtaError::SIZE_MISMATCH;
@@ -564,8 +564,17 @@ namespace ota {
     bool OtaManager::end() {
         RuntimeState& state = OtaManager::state();
 
+        // No session, or one that took no data: the other slot may hold a valid older image, and
+        // commit() would boot it. Progress stays: a CREATE_OBJECT that took no data yet is resumable.
+        if (state.expectedSize == 0 || state.written == 0) {
+            setError(INVALID_STATE);
+            BLEX_LOG_ERROR("[OTA] EXECUTE without a received image: written=%" PRIu32 ", expected=%" PRIu32 "\n",
+                state.written, state.expectedSize);
+            return false;
+        }
+
         // size check
-        if (state.expectedSize != 0 && state.written != state.expectedSize) {
+        if (state.written != state.expectedSize) {
             // mismatch
             discard();
             setError(SIZE_MISMATCH);
